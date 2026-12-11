@@ -5,7 +5,9 @@ Production-ready async FastAPI backend for voice-to-prescription pipeline
 with FHIR R4 compliance, Groq AI integration, and Supabase persistence.
 """
 
+import asyncio
 import logging
+import re
 import time
 import uuid
 from datetime import datetime
@@ -22,9 +24,12 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from config import get_settings
 from schemas import (
@@ -41,7 +46,14 @@ from schemas import (
     ProcessDictationResponse,
 )
 from services.ai_service import AIService, AIServiceError
-from services.supabase_service import SupabaseService, RLSError, SupabaseError, get_supabase_service
+from services.supabase_service import (
+    SupabaseService,
+    RLSError,
+    SupabaseError,
+    get_supabase_service,
+    close_supabase_service,
+    is_uuid,
+)
 
 # =============================================================================
 # Logging Configuration
@@ -83,22 +95,25 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     
     logger.info("Starting Voice RX V2 backend", extra={"version": _settings.app_version})
     
-    # Initialize AI Service
+    # Initialize AI Service (stays disabled without GROQ_API_KEY; never raises)
     _ai_service = AIService(_settings)
     await _ai_service.initialize()
-    
-    # Initialize Supabase Service
-    supabase = await get_supabase_service()
-    
-    logger.info("All services initialized successfully")
-    
+    if not _ai_service.is_configured:
+        logger.warning("GROQ_API_KEY not set: /api/v2/process-dictation will return 503")
+
+    # Initialize Supabase Service (stays disabled when not configured)
+    await get_supabase_service()
+
+    logger.info("Services initialized")
+
     yield
-    
+
     # Shutdown
     logger.info("Shutting down Voice RX V2 backend")
     if _ai_service:
         await _ai_service.close()
-    await supabase.close()
+        _ai_service = None
+    await close_supabase_service()
     logger.info("Shutdown complete")
 
 
@@ -160,11 +175,10 @@ async def add_process_time_header(request: Request, call_next: Any) -> Response:
 
 async def get_ai_service() -> AIService:
     """FastAPI dependency for AI service."""
+    global _ai_service
     if _ai_service is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="AI service not initialized"
-        )
+        _ai_service = AIService(_settings)
+        await _ai_service.initialize()
     return _ai_service
 
 
@@ -195,7 +209,8 @@ async def validation_exception_handler(request: Request, exc: ValidationError) -
         content={
             "success": False,
             "error": "Validation Failed",
-            "details": exc.errors(),
+            "status_code": 422,
+            "details": jsonable_encoder(exc.errors()),
             "message": "Request data failed FHIR schema validation"
         },
     )
@@ -210,6 +225,7 @@ async def ai_service_exception_handler(request: Request, exc: AIServiceError) ->
         content={
             "success": False,
             "error": "AI Service Unavailable",
+            "status_code": 503,
             "message": str(exc),
             "retry_after": 30
         },
@@ -225,6 +241,7 @@ async def rls_exception_handler(request: Request, exc: RLSError) -> JSONResponse
         content={
             "success": False,
             "error": "Access Denied",
+            "status_code": 403,
             "message": "Row Level Security policy violation: insufficient permissions"
         },
     )
@@ -239,13 +256,28 @@ async def supabase_exception_handler(request: Request, exc: SupabaseError) -> JS
         content={
             "success": False,
             "error": "Database Error",
+            "status_code": 500,
             "message": "Failed to persist clinical data"
         },
     )
 
 
-@app.exception_handler(HTTPException)
-async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
+@app.exception_handler(RequestValidationError)
+async def request_validation_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """Standardize FastAPI request validation errors (422)."""
+    return JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        content={
+            "success": False,
+            "error": "Invalid request",
+            "status_code": 422,
+            "details": jsonable_encoder(exc.errors()),
+        },
+    )
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
     """Standardize HTTP exception responses."""
     return JSONResponse(
         status_code=exc.status_code,
@@ -262,38 +294,43 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
 # =============================================================================
 
 @app.get("/health", response_model=HealthCheckResponse, tags=["Health"])
-async def health_check(
-    ai_service: AIService = Depends(get_ai_service),
-    supabase: SupabaseService = Depends(get_supabase_service),
-) -> HealthCheckResponse:
-    """Comprehensive health check for all services."""
-    services = {}
-    overall_status = "healthy"
-    
-    # Check AI Service
-    try:
-        # Quick validation - just check if initialized
-        services["ai"] = "healthy" if ai_service._initialized else "degraded"
-    except Exception:
-        services["ai"] = "unhealthy"
+async def health_check() -> HealthCheckResponse:
+    """Health check. Works with no keys configured; never depends on external services being set up."""
+    services: dict[str, str] = {}
+
+    # AI (Groq): configuration/initialization only, no network call
+    if not _settings.ai_configured:
+        services["ai"] = "not_configured"
+        services["groq"] = "not_configured"
+    else:
+        ready = _ai_service is not None and _ai_service._initialized
+        services["ai"] = "healthy" if ready else "degraded"
+        services["groq"] = "healthy" if ready else "degraded"
+
+    # Database (Supabase): optional
+    if not _settings.supabase_configured:
+        services["database"] = "not_configured"
+    else:
+        try:
+            supabase = await get_supabase_service()
+            if not supabase.enabled:
+                services["database"] = "unhealthy"
+            else:
+                await asyncio.wait_for(
+                    supabase._postgrest.from_("patients").select("id").limit(1).execute(),
+                    timeout=3.0,
+                )
+                services["database"] = "healthy"
+        except Exception:  # noqa: BLE001
+            services["database"] = "unhealthy"
+
+    if services["database"] == "unhealthy":
+        overall_status = "unhealthy" if services["ai"] != "healthy" else "degraded"
+    elif services["ai"] in ("not_configured", "degraded"):
         overall_status = "degraded"
-    
-    # Check Supabase
-    try:
-        # Test query
-        await supabase._postgrest.from_("patients").select("id").limit(1).execute()
-        services["database"] = "healthy"
-    except Exception:
-        services["database"] = "unhealthy"
-        overall_status = "degraded"
-    
-    # Check Groq connectivity (lightweight)
-    try:
-        services["groq"] = "healthy"
-    except Exception:
-        services["groq"] = "degraded"
-        overall_status = "degraded"
-    
+    else:
+        overall_status = "healthy"
+
     return HealthCheckResponse(
         status=overall_status,
         version=_settings.app_version,
@@ -308,12 +345,8 @@ async def liveness_check() -> dict[str, str]:
 
 
 @app.get("/health/ready", tags=["Health"])
-async def readiness_check(
-    ai_service: AIService = Depends(get_ai_service),
-) -> dict[str, str]:
-    """Kubernetes readiness probe."""
-    if not ai_service._initialized:
-        raise HTTPException(status_code=503, detail="Services not ready")
+async def readiness_check() -> dict[str, str]:
+    """Readiness probe: ready when the process is up (AI may be unconfigured)."""
     return {"status": "ready"}
 
 
@@ -366,6 +399,9 @@ async def process_dictation(
     6. Return structured response with FHIR resources
     """
     start_time = time.perf_counter()
+    if patient_id:
+        # FHIR ids allow only [A-Za-z0-9-.]{1,64}; normalise client ids (e.g. 'pt_123').
+        patient_id = re.sub(r"[^A-Za-z0-9\-.]", "-", patient_id.strip())[:64] or None
     request_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))
     
     logger.info(
@@ -380,19 +416,30 @@ async def process_dictation(
     )
     
     # Validate input
-    if not audio_file and not text_transcript:
+    if not audio_file and not (text_transcript and text_transcript.strip()):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Either audio_file or text_transcript must be provided"
+        )
+
+    if not getattr(ai_service, "is_configured", True):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI service is not configured: set GROQ_API_KEY in the backend environment",
         )
     
     transcript = text_transcript
     
     # Step 1: Transcribe audio if provided
     if audio_file:
-        logger.info("Transcribing audio", extra={"request_id": request_id, "filename": audio_file.filename})
+        logger.info("Transcribing audio", extra={"request_id": request_id, "audio_filename": audio_file.filename})
         try:
             audio_bytes = await audio_file.read()
+            if not audio_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Uploaded audio file is empty",
+                )
             transcript = await ai_service.transcribe_audio(
                 audio_bytes=audio_bytes,
                 filename=audio_file.filename or "dictation.wav",
@@ -434,9 +481,10 @@ async def process_dictation(
     fhir_observations: list[Observation] = []
     
     try:
-        # Build Patient resource
-        if extraction.patient:
-            fhir_patient = _build_fhir_patient(extraction.patient, doctor_id, patient_id)
+        # Build Patient resource (always, so MedicationRequest/Observation have a subject)
+        fhir_patient = _build_fhir_patient(
+            extraction.patient or PatientDemographics(), doctor_id, patient_id
+        )
         
         # Build MedicationRequest resources
         for med_extracted in extraction.medications:
@@ -476,27 +524,34 @@ async def process_dictation(
         doctor_id=doctor_id,
     )
     
-    # Step 5: Persist to Supabase (with RLS)
-    try:
-        # Save patient if new/updated
-        if fhir_patient:
-            await supabase.save_patient(fhir_patient, doctor_id)
-        
-        # Save medication requests
-        for med_req in fhir_medication_requests:
-            await supabase.save_medication_request(med_req, doctor_id)
-        
-        # Save observations
-        for obs in fhir_observations:
-            await supabase.save_observation(obs, doctor_id)
-            
-    except (RLSError, SupabaseError) as e:
-        # Don't fail the request - return resources for manual retry
-        warnings.append(f"Persistence warning: {e}")
-        logger.warning("Persistence failed, returning resources for retry", extra={"error": str(e)})
+    # Step 5: Persist to Supabase (optional; never fails the request)
+    subject_id = fhir_patient.id if fhir_patient else patient_id
+    if not getattr(supabase, "enabled", False):
+        warnings.append("Persistence skipped: Supabase is not configured")
+    elif not is_uuid(doctor_id):
+        warnings.append(
+            f"Persistence skipped: doctor id {doctor_id!r} is not a UUID (send a valid Supabase user id in X-Doctor-ID)"
+        )
+    elif not is_uuid(subject_id):
+        warnings.append(f"Persistence skipped: patient id {subject_id!r} is not a UUID")
+    else:
+        try:
+            if fhir_patient:
+                await supabase.save_patient(fhir_patient, doctor_id)
+
+            for med_req in fhir_medication_requests:
+                await supabase.save_medication_request(med_req, doctor_id, subject_id)
+
+            for obs in fhir_observations:
+                await supabase.save_observation(obs, doctor_id, subject_id)
+
+        except (RLSError, SupabaseError) as e:
+            # Don't fail the request - return resources for manual retry
+            warnings.append(f"Persistence warning: {e}")
+            logger.warning("Persistence failed, returning resources for retry", extra={"error": str(e)})
     
     # Build response
-    processing_time_ms = int((time.perf_counter() - start_time) * 1000)
+    processing_time_ms = max(1, int((time.perf_counter() - start_time) * 1000))
     
     response = ProcessDictationResponse(
         success=True,
@@ -505,6 +560,7 @@ async def process_dictation(
         patient=fhir_patient,
         medication_requests=fhir_medication_requests,
         observations=fhir_observations,
+        transcript=transcript,
         warnings=warnings,
         processing_time_ms=processing_time_ms,
         llm_confidence=extraction_response.confidence,
@@ -564,6 +620,11 @@ def _build_fhir_patient(
     )
 
 
+def _enum_value(v: Any) -> str:
+    """Return the string value of an Enum member or plain str (models use use_enum_values=True)."""
+    return str(getattr(v, "value", v))
+
+
 def _build_fhir_medication_request(
     med: MedicationRequestExtracted,
     patient_id: str,
@@ -575,11 +636,12 @@ def _build_fhir_medication_request(
     # Build dosage instruction
     timing = None
     if med.frequency_code:
+        freq_code = _enum_value(med.frequency_code)
         freq_map = {
             "QD": 1, "BID": 2, "TID": 3, "QID": 4,
             "QOD": 0.5, "Q4H": 6, "Q6H": 4, "Q8H": 3, "Q12H": 2,
         }
-        freq = freq_map.get(med.frequency_code.value, 1)
+        freq = freq_map.get(freq_code, 1)
         
         timing = Timing(
             repeat=TimingRepeat(
@@ -590,8 +652,8 @@ def _build_fhir_medication_request(
             code=CodeableConcept(
                 coding=[Coding(
                     system="http://hl7.org/fhir/v3/GTSAbbreviation",
-                    code=med.frequency_code.value,
-                    display=med.frequency_code.value,
+                    code=freq_code,
+                    display=freq_code,
                 )]
             )
         )
@@ -785,6 +847,14 @@ def _create_transaction_bundle(
 # Additional Endpoints
 # =============================================================================
 
+def _require_persistence(supabase: SupabaseService) -> None:
+    if not supabase.enabled:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Persistence is not configured: set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY",
+        )
+
+
 @app.get("/api/v2/patients/{patient_id}", response_model=Patient, tags=["Patients"])
 async def get_patient(
     patient_id: str,
@@ -792,6 +862,7 @@ async def get_patient(
     doctor_id: str = Depends(get_current_doctor_id),
 ) -> Patient:
     """Get patient by ID with RLS filtering."""
+    _require_persistence(supabase)
     patient = await supabase.get_patient_by_id(patient_id, doctor_id)
     if not patient:
         raise HTTPException(status_code=404, detail="Patient not found")
@@ -806,6 +877,7 @@ async def get_patient_medications(
     doctor_id: str = Depends(get_current_doctor_id),
 ) -> list[MedicationRequest]:
     """Get active medications for a patient."""
+    _require_persistence(supabase)
     return await supabase.get_medication_requests_for_patient(patient_id, doctor_id, status)
 
 
@@ -851,8 +923,8 @@ async def get_metrics(
             "total_operations": supabase.metrics.total_operations,
             "successful_writes": supabase.metrics.successful_writes,
             "failed_writes": supabase.metrics.failed_writes,
-            "rls_violations": supabase.metrics.rls_violations,
-            "avg_write_latency_ms": supabase.metrics.get_avg_write_latency(),
+            "rls_violations": supabase.metrics.rls_errors,
+            "avg_write_latency_ms": supabase.metrics.get_avg_latency(),
         },
     }
 

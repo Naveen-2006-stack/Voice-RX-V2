@@ -1,309 +1,196 @@
 import { create } from 'zustand';
-import { persist, devtools } from 'zustand/middleware';
-import type { Patient, Medication, VitalSigns, Symptom, Diagnosis } from './_types';
+import { persist, createJSONStorage } from 'zustand/middleware';
+import { buildBundle } from './fhir';
+import { uid } from './utils';
+import type {
+  Encounter, ExtractionResult, Gender, HealthInfo, Medication, Patient, PatientStatus, SignedEncounter,
+} from './types';
 
-interface PatientQueueItem {
-  id: string;
-  patient: Patient;
-  status: 'waiting' | 'drafting' | 'review' | 'signed' | 'archived';
-  prescription?: any;
-  startedAt: Date;
-  updatedAt: Date;
+const SEED_PATIENTS: Patient[] = [
+  { id: 'pt-seed-1', name: 'Maria Gonzalez', age: 54, gender: 'female', allergies: ['Penicillin'], createdAt: '2026-01-01T00:00:00.000Z' },
+  { id: 'pt-seed-2', name: 'James Okafor', age: 41, gender: 'male', allergies: [], createdAt: '2026-01-01T00:00:00.000Z' },
+  { id: 'pt-seed-3', name: 'Aiko Tanaka', age: 7, gender: 'female', allergies: ['Sulfa'], createdAt: '2026-01-01T00:00:00.000Z' },
+];
+
+export type View = 'workspace' | 'history';
+
+interface PersistedState {
+  patients: Patient[];
+  selectedPatientId: string | null;
+  drafts: Record<string, Encounter>;
+  history: SignedEncounter[];
+  demoMode: boolean;
 }
 
-interface VoiceState {
-  isRecording: boolean;
-  isProcessing: boolean;
-  audioLevel: number;
-  transcript: string;
-  confidence: number;
-  detectedKeywords: string[];
+interface Actions {
+  addPatient: (p: { name: string; age: number | null; gender: Gender; allergies: string[] }) => Patient;
+  selectPatient: (id: string) => void;
+  setDemoMode: (v: boolean) => void;
+  startDraft: (patientId: string, result: ExtractionResult, source: 'api' | 'demo') => void;
+  createManualDraft: (patientId: string) => void;
+  updateDraft: (patientId: string, patch: Partial<Encounter>) => void;
+  updateMedication: (patientId: string, medId: string, patch: Partial<Medication>) => void;
+  addMedication: (patientId: string) => string;
+  removeMedication: (patientId: string, medId: string) => void;
+  discardDraft: (patientId: string) => void;
+  signDraft: (patientId: string) => SignedEncounter | null;
+  deleteHistory: (id: string) => void;
 }
 
-interface UIState {
-  sidebarOpen: boolean;
-  rightSidebarOpen: boolean;
-  activeTab: 'inspector' | 'insights' | 'history';
-  theme: 'dark' | 'light';
-  currentPatientId: string | null;
+interface UiState {
+  hydrated: boolean;
+  view: View;
+  selectedHistoryId: string | null;
+  health: HealthInfo | null;
+  backendReachable: boolean | null;
+  leftOpen: boolean;
+  rightOpen: boolean;
+  shortcutsOpen: boolean;
+  addPatientOpen: boolean;
+  inputMode: 'voice' | 'text';
+  draftText: string;
+  processing: { stage: 'transcribing' | 'extracting' | 'fhir'; hasAudio: boolean } | null;
+  lastError: { message: string; kind: 'network' | 'ai_unavailable' | 'server' | 'bad_request' | 'demo_audio' } | null;
+  printTarget: { patient: Patient; encounter: Encounter; signedAt: string | null } | null;
+  set: (patch: Partial<Omit<UiState, 'set'>>) => void;
 }
 
-interface AppState {
-  // Patient Queue
-  patientQueue: PatientQueueItem[];
-  currentPatient: PatientQueueItem | null;
-  
-  // Voice
-  voice: VoiceState;
-  
-  // UI
-  ui: UIState;
-  
-  // Prescription Canvas
-  medications: Medication[];
-  vitals: VitalSigns | null;
-  symptoms: Symptom[];
-  diagnoses: Diagnosis[];
-  clinicalNotes: string;
-  
-  // Actions
-  addPatientToQueue: (patient: Patient) => void;
-  removePatientFromQueue: (id: string) => void;
-  setCurrentPatient: (id: string | null) => void;
-  updatePatientStatus: (id: string, status: PatientQueueItem['status']) => void;
-  
-  // Voice Actions
-  setRecording: (isRecording: boolean) => void;
-  setProcessing: (isProcessing: boolean) => void;
-  setAudioLevel: (level: number) => void;
-  setTranscript: (transcript: string) => void;
-  setConfidence: (confidence: number) => void;
-  addDetectedKeyword: (keyword: string) => void;
-  clearVoiceState: () => void;
-  
-  // Prescription Actions
-  addMedication: (med: Medication) => void;
-  updateMedication: (id: string, updates: Partial<Medication>) => void;
-  removeMedication: (id: string) => void;
-  confirmMedication: (id: string) => void;
-  setVitals: (vitals: VitalSigns | null) => void;
-  addSymptom: (symptom: Symptom) => void;
-  removeSymptom: (id: string) => void;
-  addDiagnosis: (diagnosis: Diagnosis) => void;
-  updatePrescription: (updates: Partial<{ clinicalNotes: string }>) => void;
-  
-  // UI Actions
-  toggleSidebar: () => void;
-  setSidebarOpen: (open: boolean) => void;
-  toggleRightSidebar: () => void;
-  setActiveTab: (tab: UIState['activeTab']) => void;
-  toggleTheme: () => void;
-  
-  // Reset
-  resetSession: () => void;
+export type Store = PersistedState & Actions & UiState;
+
+const blankMed = (): Medication => ({
+  id: uid('med'), medicationName: '', dosageValue: null, dosageUnit: 'mg', frequencyCode: null, frequencyText: null,
+  route: 'oral', routeText: 'oral', durationValue: null, durationUnit: 'day', prnReason: null, patientInstructions: null,
+  notes: null, quantity: null, refills: null, confirmed: false,
+});
+
+function emptyEncounter(patientId: string, source: Encounter['source']): Encounter {
+  return {
+    id: uid('enc'), patientId, createdAt: new Date().toISOString(), source, transcript: '', medications: [], vitals: null,
+    symptoms: [], diagnoses: [], allergies: [], clinicalNotes: '', plan: '', followUp: '', confidence: null, warnings: [],
+    processingTimeMs: null, acknowledged: [],
+  };
 }
 
-const initialVoiceState: VoiceState = {
-  isRecording: false,
-  isProcessing: false,
-  audioLevel: 0,
-  transcript: '',
-  confidence: 0,
-  detectedKeywords: [],
-};
+export const useStore = create<Store>()(
+  persist(
+    (set, get) => ({
+      patients: SEED_PATIENTS,
+      selectedPatientId: SEED_PATIENTS[0].id,
+      drafts: {},
+      history: [],
+      demoMode: false,
 
-const initialUIState: UIState = {
-  sidebarOpen: true,
-  rightSidebarOpen: true,
-  activeTab: 'inspector',
-  theme: 'dark',
-  currentPatientId: null,
-};
+      hydrated: false,
+      view: 'workspace',
+      selectedHistoryId: null,
+      health: null,
+      backendReachable: null,
+      leftOpen: false,
+      rightOpen: false,
+      shortcutsOpen: false,
+      addPatientOpen: false,
+      inputMode: 'voice',
+      draftText: '',
+      processing: null,
+      lastError: null,
+      printTarget: null,
+      set: (patch) => set(patch),
 
-export const useAppStore = create<AppState>()(
-  devtools(
-    persist(
-      (set, get) => ({
-        // Initial State
-        patientQueue: [],
-        currentPatient: null,
-        voice: initialVoiceState,
-        ui: initialUIState,
-        medications: [],
-        vitals: null,
-        symptoms: [],
-        diagnoses: [],
-        clinicalNotes: '',
-        
-        // Patient Queue Actions
-        addPatientToQueue: (patient) => set((state) => ({
-          patientQueue: [...state.patientQueue, {
-            id: crypto.randomUUID(),
-            patient,
-            status: 'waiting',
-            startedAt: new Date(),
-            updatedAt: new Date(),
-          }],
-        })),
-        
-        removePatientFromQueue: (id) => set((state) => ({
-          patientQueue: state.patientQueue.filter(p => p.id !== id),
-          currentPatient: state.currentPatient?.id === id ? null : state.currentPatient,
-        })),
-        
-        setCurrentPatient: (id) => set((state) => ({
-          currentPatient: id ? state.patientQueue.find(p => p.id === id) || null : null,
-          ui: { ...state.ui, currentPatientId: id },
-        })),
-        
-        updatePatientStatus: (id, status) => set((state) => ({
-          patientQueue: state.patientQueue.map(p => 
-            p.id === id ? { ...p, status, updatedAt: new Date() } : p
-          ),
-          currentPatient: state.currentPatient?.id === id 
-            ? { ...state.currentPatient, status, updatedAt: new Date() } 
-            : state.currentPatient,
-        })),
-        
-        // Voice Actions
-        setRecording: (isRecording) => set((state) => ({
-          voice: { ...state.voice, isRecording },
-        })),
-        
-        setProcessing: (isProcessing) => set((state) => ({
-          voice: { ...state.voice, isProcessing },
-        })),
-        
-        setAudioLevel: (audioLevel) => set((state) => ({
-          voice: { ...state.voice, audioLevel },
-        })),
-        
-        setTranscript: (transcript) => set((state) => ({
-          voice: { ...state.voice, transcript },
-        })),
-        
-        setConfidence: (confidence) => set((state) => ({
-          voice: { ...state.voice, confidence },
-        })),
-        
-        addDetectedKeyword: (keyword) => set((state) => ({
-          voice: { 
-            ...state.voice, 
-            detectedKeywords: [...new Set([...state.voice.detectedKeywords, keyword])] 
-          },
-        })),
-        
-        clearVoiceState: () => set((state) => ({
-          voice: initialVoiceState,
-        })),
-        
-        // Prescription Actions
-        addMedication: (med) => set((state) => ({
-          medications: [...state.medications, med],
-        })),
-        
-        updateMedication: (id, updates) => set((state) => ({
-          medications: state.medications.map(m => m.id === id ? { ...m, ...updates, updatedAt: new Date() } : m),
-        })),
-        
-        removeMedication: (id) => set((state) => ({
-          medications: state.medications.filter(m => m.id !== id),
-        })),
-        
-        confirmMedication: (id) => set((state) => ({
-          medications: state.medications.map(m => 
-            m.id === id ? { ...m, status: 'confirmed' as const } : m
-          ),
-        })),
-        
-        setVitals: (vitals) => set({ vitals }),
-        
-        addSymptom: (symptom) => set((state) => ({
-          symptoms: [...state.symptoms, symptom],
-        })),
-        
-        removeSymptom: (id) => set((state) => ({
-          symptoms: state.symptoms.filter(s => s.id !== id),
-        })),
-        
-        addDiagnosis: (diagnosis) => set((state) => ({
-          diagnoses: [...state.diagnoses, diagnosis],
-        })),
-        
-        updatePrescription: (updates) => set((state) => ({
-          clinicalNotes: updates.clinicalNotes ?? state.clinicalNotes,
-        })),
-        
-        // UI Actions
-        toggleSidebar: () => set((state) => ({
-          ui: { ...state.ui, sidebarOpen: !state.ui.sidebarOpen },
-        })),
-        
-        setSidebarOpen: (open) => set((state) => ({
-          ui: { ...state.ui, sidebarOpen: open },
-        })),
-        
-        toggleRightSidebar: () => set((state) => ({
-          ui: { ...state.ui, rightSidebarOpen: !state.ui.rightSidebarOpen },
-        })),
-        
-        setActiveTab: (tab) => set((state) => ({
-          ui: { ...state.ui, activeTab: tab },
-        })),
-        
-        toggleTheme: () => set((state) => ({
-          ui: { ...state.ui, theme: state.ui.theme === 'dark' ? 'light' : 'dark' },
-        })),
-        
-        // Reset
-        resetSession: () => set({
-          currentPatient: null,
-          voice: initialVoiceState,
-          medications: [],
-          vitals: null,
-          symptoms: [],
-          diagnoses: [],
-          clinicalNotes: '',
+      addPatient: (p) => {
+        const patient: Patient = { id: uid('pt'), createdAt: new Date().toISOString(), ...p };
+        set((s) => ({ patients: [patient, ...s.patients], selectedPatientId: patient.id, view: 'workspace' }));
+        return patient;
+      },
+      selectPatient: (id) => set({ selectedPatientId: id, view: 'workspace' }),
+      setDemoMode: (v) => set({ demoMode: v }),
+
+      startDraft: (patientId, r, source) => {
+        const enc: Encounter = {
+          ...emptyEncounter(patientId, source),
+          transcript: r.transcript,
+          medications: r.medications.map((m) => ({ ...m, id: uid('med'), confirmed: false })),
+          vitals: r.vitals,
+          symptoms: r.symptoms,
+          diagnoses: r.diagnoses,
+          allergies: r.allergies,
+          clinicalNotes: r.clinicalNotes ?? '',
+          plan: r.plan ?? '',
+          followUp: r.followUp ?? '',
+          confidence: r.confidence,
+          warnings: r.warnings,
+          processingTimeMs: r.processingTimeMs,
+        };
+        set((s) => ({ drafts: { ...s.drafts, [patientId]: enc } }));
+      },
+      createManualDraft: (patientId) =>
+        set((s) => ({ drafts: { ...s.drafts, [patientId]: { ...emptyEncounter(patientId, 'manual'), medications: [blankMed()] } } })),
+      updateDraft: (patientId, patch) =>
+        set((s) => (s.drafts[patientId] ? { drafts: { ...s.drafts, [patientId]: { ...s.drafts[patientId], ...patch } } } : s)),
+      updateMedication: (patientId, medId, patch) =>
+        set((s) => {
+          const d = s.drafts[patientId];
+          if (!d) return s;
+          // Any content edit un-confirms the medication; toggling `confirmed` itself is explicit.
+          const reset = 'confirmed' in patch ? {} : { confirmed: false };
+          return {
+            drafts: { ...s.drafts, [patientId]: { ...d, medications: d.medications.map((m) => (m.id === medId ? { ...m, ...patch, ...reset } : m)) } },
+          };
         }),
+      addMedication: (patientId) => {
+        const m = blankMed();
+        set((s) => {
+          const d = s.drafts[patientId] ?? emptyEncounter(patientId, 'manual');
+          return { drafts: { ...s.drafts, [patientId]: { ...d, medications: [...d.medications, m] } } };
+        });
+        return m.id;
+      },
+      removeMedication: (patientId, medId) =>
+        set((s) => {
+          const d = s.drafts[patientId];
+          if (!d) return s;
+          return { drafts: { ...s.drafts, [patientId]: { ...d, medications: d.medications.filter((m) => m.id !== medId) } } };
+        }),
+      discardDraft: (patientId) =>
+        set((s) => {
+          const drafts = { ...s.drafts };
+          delete drafts[patientId];
+          return { drafts };
+        }),
+      signDraft: (patientId) => {
+        const s = get();
+        const draft = s.drafts[patientId];
+        const patient = s.patients.find((p) => p.id === patientId);
+        if (!draft || !patient) return null;
+        const signedAt = new Date().toISOString();
+        const entry: SignedEncounter = {
+          id: draft.id,
+          signedAt,
+          patient,
+          encounter: draft,
+          fhirBundle: buildBundle(patient, draft, { signed: true, when: signedAt }),
+        };
+        const drafts = { ...s.drafts };
+        delete drafts[patientId];
+        set({ drafts, history: [entry, ...s.history], selectedHistoryId: entry.id });
+        return entry;
+      },
+      deleteHistory: (id) =>
+        set((s) => ({ history: s.history.filter((h) => h.id !== id), selectedHistoryId: s.selectedHistoryId === id ? null : s.selectedHistoryId })),
+    }),
+    {
+      name: 'voice-rx-v2',
+      version: 1,
+      storage: createJSONStorage(() => localStorage),
+      skipHydration: true,
+      partialize: (s): PersistedState => ({
+        patients: s.patients, selectedPatientId: s.selectedPatientId, drafts: s.drafts, history: s.history, demoMode: s.demoMode,
       }),
-      {
-        name: 'voice-rx-v2-storage',
-        partialize: (state) => ({
-          ui: { ...state.ui, sidebarOpen: true, rightSidebarOpen: true },
-          patientQueue: state.patientQueue.slice(-10),
-        }),
-      }
-    ),
-    { name: 'VoiceRX-V2' }
-  )
+    },
+  ),
 );
 
-// Selectors for performance
-export const usePatientQueue = () => useAppStore((state) => state.patientQueue);
-export const useCurrentPatient = () => useAppStore((state) => state.currentPatient);
-export const useVoiceState = () => useAppStore((state) => state.voice);
-export const useUIState = () => useAppStore((state) => state.ui);
-export const useMedications = () => useAppStore((state) => state.medications);
-export const useVitals = () => useAppStore((state) => state.vitals);
-export const useSymptoms = () => useAppStore((state) => state.symptoms);
-export const useDiagnoses = () => useAppStore((state) => state.diagnoses);
-export const useClinicalNotes = () => useAppStore((state) => state.clinicalNotes);
-
-// Action selectors
-export const usePatientActions = () => useAppStore((state) => ({
-  addPatientToQueue: state.addPatientToQueue,
-  removePatientFromQueue: state.removePatientFromQueue,
-  setCurrentPatient: state.setCurrentPatient,
-  updatePatientStatus: state.updatePatientStatus,
-}));
-
-export const useVoiceActions = () => useAppStore((state) => ({
-  setRecording: state.setRecording,
-  setProcessing: state.setProcessing,
-  setAudioLevel: state.setAudioLevel,
-  setTranscript: state.setTranscript,
-  setConfidence: state.setConfidence,
-  addDetectedKeyword: state.addDetectedKeyword,
-  clearVoiceState: state.clearVoiceState,
-}));
-
-export const usePrescriptionActions = () => useAppStore((state) => ({
-  addMedication: state.addMedication,
-  updateMedication: state.updateMedication,
-  removeMedication: state.removeMedication,
-  confirmMedication: state.confirmMedication,
-  setVitals: state.setVitals,
-  addSymptom: state.addSymptom,
-  removeSymptom: state.removeSymptom,
-  addDiagnosis: state.addDiagnosis,
-  updatePrescription: state.updatePrescription,
-}));
-
-export const useUIActions = () => useAppStore((state) => ({
-  toggleSidebar: state.toggleSidebar,
-  setSidebarOpen: state.setSidebarOpen,
-  toggleRightSidebar: state.toggleRightSidebar,
-  setActiveTab: state.setActiveTab,
-  toggleTheme: state.toggleTheme,
-  resetSession: state.resetSession,
-}));
+export function patientStatus(patientId: string, drafts: Record<string, Encounter>, history: SignedEncounter[]): PatientStatus {
+  if (drafts[patientId]) return 'drafting';
+  if (history.some((h) => h.patient.id === patientId)) return 'signed';
+  return 'waiting';
+}

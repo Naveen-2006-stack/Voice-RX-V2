@@ -30,19 +30,21 @@ class Settings(BaseSettings):
     port: int = 8000
     workers: int = 1
 
-    # Groq API (Llama 3.1/3.3 + Whisper)
-    groq_api_key: str = Field(..., min_length=1)
+    # Groq API (LLM + Whisper). Optional at startup; dictation returns 503 without a key.
+    groq_api_key: str = ""
     groq_api_base: str = "https://api.groq.com/openai/v1"
-    groq_llm_model: str = Field(default="llama-3.1-70b-versatile")
-    groq_whisper_model: str = Field(default="whisper-large-v3")
+    groq_llm_model: str = Field(default="openai/gpt-oss-120b")
+    groq_whisper_model: str = Field(default="whisper-large-v3-turbo")
     groq_timeout_seconds: float = Field(default=30.0, ge=1.0, le=120.0)
     groq_max_retries: int = Field(default=2, ge=0, le=5)
 
     # Supabase (PostgreSQL with RLS)
-    supabase_url: str = Field(..., min_length=1)
-    supabase_anon_key: str = Field(..., min_length=1)
-    supabase_service_role_key: str = Field(..., min_length=1)
+    # All optional: without them the app runs with persistence disabled.
+    supabase_url: str = ""
+    supabase_anon_key: str = ""
+    supabase_service_role_key: str = ""
     supabase_schema: str = "public"
+    supabase_db_url: str = ""  # optional direct Postgres DSN for the asyncpg pool
 
     # Database connection pool
     db_pool_size: int = Field(default=10, ge=1, le=50)
@@ -63,7 +65,7 @@ class Settings(BaseSettings):
     log_format: str = "json"
 
     # Security
-    jwt_secret_key: str = Field(..., min_length=32)
+    jwt_secret_key: str = ""
     jwt_algorithm: str = "HS256"
     jwt_expiration_minutes: int = Field(default=60, ge=5, le=1440)
 
@@ -91,10 +93,35 @@ class Settings(BaseSettings):
     rate_limit_enabled: bool = True
 
     # CORS
-    cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000", "http://localhost:5173"])
+    cors_origins: list[str] = Field(
+        default_factory=lambda: [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://localhost:5173",
+        ]
+    )
     cors_allow_credentials: bool = True
     cors_allow_methods: list[str] = Field(default_factory=lambda: ["GET", "POST", "PUT", "DELETE", "OPTIONS"])
-    cors_allow_headers: list[str] = Field(default_factory=lambda: ["*"])
+    cors_allow_headers: list[str] = Field(
+        default_factory=lambda: ["X-Doctor-ID", "Content-Type", "Authorization", "X-Request-ID"]
+    )
+
+    # Helpers -----------------------------------------------------------------
+    @staticmethod
+    def _is_real(value: str) -> bool:
+        v = (value or "").strip().lower()
+        if not v:
+            return False
+        placeholders = ("your_", "your-", "gsk_your", "changeme", "<")
+        return not any(p in v for p in placeholders)
+
+    @property
+    def ai_configured(self) -> bool:
+        return self._is_real(self.groq_api_key)
+
+    @property
+    def supabase_configured(self) -> bool:
+        return self._is_real(self.supabase_url) and self._is_real(self.supabase_service_role_key)
 
 
 @lru_cache(maxsize=1)

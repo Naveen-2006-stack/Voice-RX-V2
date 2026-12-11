@@ -18,6 +18,7 @@ from typing import Any, Literal, Optional
 from uuid import uuid4
 
 from pydantic import (
+    SerializeAsAny,
     BaseModel,
     ConfigDict,
     Field,
@@ -217,6 +218,9 @@ class FHIRDecimal(Decimal):
         return core_schema.no_info_before_validator_function(
             cls._validate,
             core_schema.decimal_schema(),
+            serialization=core_schema.plain_serializer_function_ser_schema(
+                float, when_used="json"
+            ),
         )
 
 
@@ -241,16 +245,13 @@ class FHIRBaseModel(BaseModel):
             mode="json",
             by_alias=True,
             exclude_none=True,
-            exclude_unset=True,
         )
 
     def to_fhir_json_string(self) -> str:
         """Serialize to FHIR JSON string."""
         return self.model_dump_json(
-            mode="json",
             by_alias=True,
             exclude_none=True,
-            exclude_unset=True,
         )
 
 
@@ -949,7 +950,7 @@ class BundleEntry(FHIRBaseModel):
     """Bundle Entry."""
     link: Optional[list[BundleLink]] = Field(default=None, alias="link")
     fullUrl: Optional[FHIRUri] = Field(default=None, alias="fullUrl")
-    resource: Optional[FHIRResource] = Field(default=None, alias="resource")
+    resource: Optional[SerializeAsAny[FHIRResource]] = Field(default=None, alias="resource")
     search: Optional["BundleEntrySearch"] = Field(default=None, alias="search")
     request: Optional["BundleEntryRequest"] = Field(default=None, alias="request")
     response: Optional["BundleEntryResponse"] = Field(default=None, alias="response")
@@ -977,7 +978,7 @@ class BundleEntryResponse(FHIRBaseModel):
     location: Optional[FHIRUri] = Field(default=None, alias="location")
     etag: Optional[FHIRString] = Field(default=None, alias="etag")
     lastModified: Optional[FHIRInstant] = Field(default=None, alias="lastModified")
-    outcome: Optional[FHIRResource] = Field(default=None, alias="outcome")
+    outcome: Optional[SerializeAsAny[FHIRResource]] = Field(default=None, alias="outcome")
 
 
 class Signature(FHIRBaseModel):
@@ -1036,6 +1037,7 @@ class ProcessDictationResponse(FHIRBaseModel):
     patient: Optional[Patient] = Field(default=None, description="Created/updated patient")
     medication_requests: list[MedicationRequest] = Field(default_factory=list, alias="medicationRequests", description="Created medication requests")
     observations: list[Observation] = Field(default_factory=list, description="Created observations")
+    transcript: Optional[str] = Field(default=None, description="Transcript used for extraction")
     warnings: list[FHIRString] = Field(default_factory=list, description="Validation warnings")
     processing_time_ms: FHIRPositiveInt = Field(..., alias="processingTimeMs", description="Processing time in milliseconds")
     llm_confidence: FHIRDecimal = Field(..., ge=0, le=1, alias="llmConfidence", description="LLM extraction confidence")
@@ -1061,7 +1063,7 @@ class HealthCheckResponse(FHIRBaseModel):
     status: Literal["healthy", "degraded", "unhealthy"] = Field(...)
     version: FHIRString = Field(...)
     timestamp: FHIRDateTime = Field(default_factory=lambda: datetime.now())
-    services: dict[str, Literal["healthy", "degraded", "unhealthy"]] = Field(default_factory=dict)
+    services: dict[str, Literal["healthy", "degraded", "unhealthy", "disabled", "not_configured"]] = Field(default_factory=dict)
 
 
 # =============================================================================

@@ -1,147 +1,43 @@
-# Voice RX V2 - Frontend
+# Voice RX frontend
 
-Next.js 15 medical cockpit for real-time voice-to-prescription workflow.
+Next.js 15 / React 18 / Tailwind 3 / TypeScript workspace for dictating prescriptions: record or type, review an editable draft, pass safety checks, sign, and export (print, FHIR R4 JSON).
 
-## Tech Stack
+![Desktop dark](../docs/screenshots/desktop-dark.png)
 
-- **Framework**: Next.js 15 (App Router, React 18, TypeScript)
-- **Styling**: Tailwind CSS, CSS Variables for theming
-- **Components**: Radix UI primitives + custom medical components
-- **Animation**: Framer Motion (physics-based, spring animations)
-- **State**: Zustand with persistence + React Context for theme
-- **Icons**: Lucide React
-- **Notifications**: Sonner
-
-## Quick Start
+## Setup
 
 ```bash
-cd frontend
+cp .env.example .env.local   # NEXT_PUBLIC_API_URL defaults to http://localhost:8000
 npm install
-cp .env.example .env.local
-npm run dev
+npm run dev                  # http://localhost:3000
 ```
 
-Open http://localhost:3000
+Checks: `npx tsc --noEmit`, `npm run lint`, `npm test`, `npm run build`.
 
-## Project Structure
+The browser calls the backend directly (`POST /api/v2/process-dictation`, `GET /health`), so the backend CORS origins must include `http://localhost:3000`.
 
-```
-frontend/
-├── src/
-│   ├── app/
-│   │   ├── layout.tsx          # Root layout with providers
-│   │   ├── page.tsx            # Main dashboard page
-│   │   └── globals.css         # Global styles + CSS variables
-│   ├── components/
-│   │   ├── Providers.tsx       # Theme + Toast providers
-│   │   ├── VoiceHUD.tsx        # Audio recording + visualization
-│   │   ├── PrescriptionCanvas.tsx  # Interactive prescription editor
-│   │   ├── PatientQueue.tsx    # Left sidebar patient list
-│   │   └── FHIRInspector.tsx   # Right sidebar FHIR inspector
-│   ├── lib/
-│   │   ├── store.ts            # Zustand state management
-│   │   └── utils.ts            # Utility functions
-│   └── _types.ts               # TypeScript type definitions
-├── package.json
-├── tsconfig.json
-├── tailwind.config.ts
-├── next.config.js
-└── postcss.config.js
-```
+## Features
 
-## Key Components
+- Recorder: real MediaRecorder capture with a live canvas waveform, timer, pause/resume, stop, discard, playback before sending, re-record; handles permission prompt, denied and unsupported states. "Type instead" text dictation.
+- Backend status pill (polls `/health`). If the server is unreachable or the AI is not configured, **Demo mode** (a narrow local rule-based parser, clearly labelled) can be enabled from the banner or header toggle. Demo mode cannot transcribe audio.
+- Editable medication cards (inline edit, confirm, remove, add manually), vitals grid with normal-range flags, symptoms, diagnoses, notes/plan/follow-up.
+- "Needs review" banner when AI confidence is below 50% or the server returns warnings.
+- Safety checks: allergy conflicts (direct and drug class, e.g. penicillin to amoxicillin) and duplicate drugs. Signing is blocked until every medication is confirmed and every alert acknowledged.
+- Patients sidebar (search, add patient, waiting/drafting/signed), History (localStorage, search, read-only reopen, delete).
+- FHIR R4 bundle is built in the browser from the current edited draft; inspector panel with copy/download. Exports: print prescription, FHIR JSON, copy transcript, copy summary.
+- Light/dark theme (system default, header toggle), responsive (drawers below lg/xl), print stylesheet for the prescription.
+- Data lives in `localStorage` on this device only. Every screen shows "AI-generated draft: clinician must verify".
 
-### VoiceHUD
-- Real-time audio waveform visualization (Canvas-based)
-- Morphing states: Idle → Recording → Processing → Syncing → Error
-- Speech detection with visual feedback
-- Recognized command badges (structural anchors)
+## Keyboard shortcuts
 
-### PrescriptionCanvas
-- Expandable medication cards with inline editing
-- Smart fields with confidence indicators
-- Auto-expanding shorthand (BID → "Twice daily")
-- Sign & Send with satisfying animation
+| Key | Action |
+| --- | --- |
+| `R` | Start / stop recording (not while typing in a field) |
+| `Esc` | Cancel recording / close dialog |
+| `Ctrl/Cmd + Enter` | Sign the prescription (or process typed dictation) |
+| `Ctrl/Cmd + K` | Focus patient search |
+| `?` | Show shortcuts |
 
-### PatientQueue
-- Real-time status tracking
-- Search + filter
-- Keyboard navigation
-- Drag-ready architecture
+## Layout
 
-### FHIRInspector
-- Collapsible resource sections
-- Live FHIR JSON preview
-- Confidence scoring per resource
-- Bundle export
-
-## Keyboard Shortcuts
-
-| Shortcut | Action |
-|----------|--------|
-| `Space` | Toggle recording |
-| `Cmd+K` | Search patients |
-| `Cmd+Enter` | Sign & Send |
-| `Cmd+B` | Toggle sidebar |
-| `Cmd+Shift+T` | Toggle theme |
-
-## Theming
-
-CSS variables in `globals.css`:
-- `--background`, `--foreground`
-- `--primary`, `--primary-foreground`
-- `--card`, `--card-foreground`
-- `--radius`
-- Medical accent colors: `--medical-emerald`, `--medical-amber`, `--medical-rose`
-
-## Environment Variables
-
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `NEXT_PUBLIC_API_URL` | Backend API URL | `http://localhost:8000` |
-| `NEXT_PUBLIC_ENABLE_MOCK_DATA` | Use mock data | `true` |
-
-## Backend Integration
-
-The frontend connects to the FastAPI backend at `/api/v2/process-dictation`:
-
-```typescript
-// Expected response shape
-interface DictationResponse {
-  success: boolean;
-  extraction: ClinicalExtraction;
-  fhirBundle?: FHIRBundle;
-  medications: MedicationRequest[];
-  observations: Observation[];
-  warnings: string[];
-  processingTimeMs: number;
-  llmConfidence: number;
-}
-```
-
-## Development
-
-```bash
-npm run dev       # Start dev server with Turbopack
-npm run build     # Production build
-npm run start     # Start production server
-npm run lint      # ESLint
-npm run type-check # TypeScript check
-```
-
-## Accessibility
-
-- WCAG 2.1 AA compliant
-- Full keyboard navigation
-- ARIA labels on all interactive elements
-- Focus visible states
-- Reduced motion support
-- High contrast mode compatible
-
-## Performance
-
-- Framer Motion layout animations (GPU accelerated)
-- Zustand selectors for minimal re-renders
-- Canvas-based waveform (60fps)
-- Code splitting via Next.js App Router
-- Turbopack for fast HMR
+`src/lib` holds types, API client, response normalisation, demo parser, safety checks, FHIR builder, zustand store and the recorder hook (unit tests next to them). `src/components` holds the UI.

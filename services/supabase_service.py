@@ -11,14 +11,15 @@ Provides production-ready async database operations with:
 import json
 import logging
 import time
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, AsyncGenerator, Optional
 
 import asyncpg
 from postgrest import AsyncPostgrestClient
-from supabase._async.client import create_client as acreate_client, AsyncClient
+from supabase import AsyncClient, acreate_client
 
 from config import get_settings
 from schemas import (
@@ -70,8 +71,21 @@ class SupabaseMetrics:
 # Supabase Service
 # =============================================================================
 
+def is_uuid(value: Any) -> bool:
+    """True if value is a valid UUID string (required by the doctor_id/patient_id columns)."""
+    try:
+        uuid.UUID(str(value))
+        return True
+    except (ValueError, AttributeError, TypeError):
+        return False
+
+
 class SupabaseService:
-    """Async Supabase service with RLS context management."""
+    """Async Supabase service with RLS context management.
+
+    Optional: when SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are missing (or placeholders)
+    the service stays disabled (`enabled` is False) and callers skip persistence.
+    """
 
     def __init__(self, settings: Optional[Any] = None) -> None:
         self._settings = settings or get_settings()
@@ -81,43 +95,53 @@ class SupabaseService:
         self._metrics = SupabaseMetrics()
         self._initialized = False
 
+    @property
+    def enabled(self) -> bool:
+        """True when Supabase is configured and the client was created."""
+        return self._postgrest is not None
+
+    @property
+    def configured(self) -> bool:
+        return bool(getattr(self._settings, "supabase_configured", False))
+
     async def initialize(self) -> None:
-        """Initialize Supabase client and connection pool."""
+        """Initialize Supabase client (and optional direct pool). No-op if not configured."""
         if self._initialized:
             return
+        self._initialized = True
 
-        # Create async Supabase client
-        self._client = await acreate_client(
-            self._settings.supabase_url,
-            self._settings.supabase_service_role_key,
-        )
-        self._postgrest = self._client.postgrest
+        if not self.configured:
+            logger.warning("Supabase not configured; persistence disabled")
+            return
 
-        # Create asyncpg pool for raw SQL / transactions
         try:
-            db_url = self._settings.supabase_url.replace("https://", "postgresql://").replace(".supabase.co", ".supabase.co:5432/postgres")
-            if "your-project" in db_url or "https://" in db_url:
-                logger.warning("Supabase URL placeholder detected; skipping direct database connection pool setup.")
-                self._pool = None
-            else:
+            self._client = await acreate_client(
+                self._settings.supabase_url,
+                self._settings.supabase_service_role_key,
+            )
+            self._postgrest = self._client.postgrest
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Supabase client init failed; persistence disabled: %s", e)
+            self._client = None
+            self._postgrest = None
+            return
+
+        # Optional direct Postgres pool (needs the DB password, so only if SUPABASE_DB_URL is set)
+        db_url = getattr(self._settings, "supabase_db_url", "")
+        if db_url:
+            try:
                 self._pool = await asyncpg.create_pool(
                     dsn=db_url,
-                    min_size=2,
+                    min_size=1,
                     max_size=self._settings.db_pool_size,
-                    max_overflow=self._settings.db_max_overflow,
                     timeout=self._settings.db_pool_timeout,
                     command_timeout=60,
                 )
-        except Exception as e:
-            logger.warning(
-                "Could not initialize direct database connection pool (asyncpg). "
-                "Core functionality using REST client will still work. Error: %s",
-                e
-            )
-            self._pool = None
+            except Exception as e:  # noqa: BLE001
+                logger.warning("Could not initialize asyncpg pool; REST client still works: %s", e)
+                self._pool = None
 
-        self._initialized = True
-        logger.info("Supabase service initialized", extra={"pool_size": self._settings.db_pool_size})
+        logger.info("Supabase service initialized")
 
     async def close(self) -> None:
         """Close connections gracefully."""
@@ -125,8 +149,11 @@ class SupabaseService:
             await self._pool.close()
             self._pool = None
         if self._client:
-            await self._client.aclose()
+            closer = getattr(self._client, "aclose", None)
+            if closer:
+                await closer()
             self._client = None
+        self._postgrest = None
         self._initialized = False
         logger.info("Supabase service closed")
 
@@ -143,6 +170,11 @@ class SupabaseService:
     def metrics(self) -> SupabaseMetrics:
         return self._metrics
 
+    def _require(self) -> AsyncPostgrestClient:
+        if self._postgrest is None:
+            raise SupabaseError("Supabase is not configured")
+        return self._postgrest
+
     # -------------------------------------------------------------------------
     # RLS Context Management
     # -------------------------------------------------------------------------
@@ -150,36 +182,38 @@ class SupabaseService:
     @asynccontextmanager
     async def rls_context(self, user_id: str, role: str = "doctor") -> AsyncGenerator[None, None]:
         """
-        Context manager to set RLS session variables.
-        
-        Uses PostgreSQL's SET LOCAL for transaction-scoped RLS context.
-        Requires Supabase RLS policies to reference current_setting('request.jwt.claims', true).
+        Context manager to set RLS session variables (direct pool only).
+
+        Uses set_config(..., true) for transaction-scoped claims, which RLS policies
+        reading request.jwt.claims / auth.uid() pick up.
         """
         if not self._pool:
             raise SupabaseError("Connection pool not initialized")
 
         async with self._pool.acquire() as conn:
             async with conn.transaction():
-                # Set JWT claims for RLS policies
                 jwt_claims = json.dumps({"sub": user_id, "role": role})
-                await conn.execute(
-                    "SET LOCAL request.jwt.claims = $1",
-                    jwt_claims
-                )
-                await conn.execute("SET LOCAL request.jwt.claim = $1", user_id)
-                
-                # Set session user for audit
-                await conn.execute("SET LOCAL app.current_user_id = $1", user_id)
-                
-                try:
-                    yield
-                finally:
-                    # Reset handled by transaction rollback/commit
-                    pass
+                await conn.execute("SELECT set_config('request.jwt.claims', $1, true)", jwt_claims)
+                await conn.execute("SELECT set_config('request.jwt.claim.sub', $1, true)", user_id)
+                yield
 
     # -------------------------------------------------------------------------
-    # FHIR Resource Persistence
+    # FHIR Resource Persistence (row shapes match supabase/migrations/001_init.sql)
     # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _now() -> str:
+        return datetime.now(timezone.utc).isoformat()
+
+    async def _insert(self, table: str, row: dict[str, Any], upsert: bool = False) -> None:
+        client = self._require()
+        query = client.from_(table).upsert(row) if upsert else client.from_(table).insert(row)
+        result = await query.execute()
+        if not result.data:
+            raise SupabaseError(f"{table} save returned no data")
+
+    def _record_error(self, e: Exception) -> None:
+        self._metrics.record_failure(str(e), is_rls="row-level security" in str(e).lower())
 
     async def save_patient(
         self,
@@ -187,49 +221,37 @@ class SupabaseService:
         doctor_id: str,
         transaction: Optional[asyncpg.Connection] = None,
     ) -> Patient:
-        """
-        Save or update Patient resource with RLS context.
-        
-        Uses upsert on identifier.system+value for idempotency.
-        """
+        """Upsert a Patient (by id), refusing to overwrite another doctor's patient."""
         start = time.perf_counter()
-        
         try:
-            # Convert to dict for Supabase
-            patient_dict = patient.to_fhir_json()
-            patient_dict["doctor_id"] = doctor_id  # For RLS
-            patient_dict["created_at"] = datetime.utcnow().isoformat()
-            patient_dict["updated_at"] = datetime.utcnow().isoformat()
+            client = self._require()
+            resource = patient.to_fhir_json()
+            patient_id = resource.get("id")
+            if not is_uuid(patient_id):
+                raise SupabaseError(f"Patient id {patient_id!r} is not a UUID")
 
-            # Use upsert on identifier
-            identifier = patient_dict.get("identifier", [{}])[0] if patient_dict.get("identifier") else {}
-            system = identifier.get("system")
-            value = identifier.get("value")
+            existing = await client.from_("patients").select("id,doctor_id").eq("id", patient_id).execute()
+            if existing.data and str(existing.data[0].get("doctor_id")) != str(doctor_id):
+                raise RLSError("Patient belongs to another doctor (row-level security)")
 
-            if system and value:
-                # Check existing
-                existing = await self._postgrest.from_("patients").select("id").eq(
-                    "identifier->0->>system", system
-                ).eq("identifier->0->>value", value).execute()
-                
-                if existing.data:
-                    patient_dict["id"] = existing.data[0]["id"]
-                    result = await self._postgrest.from_("patients").upsert(patient_dict).execute()
-                else:
-                    result = await self._postgrest.from_("patients").insert(patient_dict).execute()
-            else:
-                result = await self._postgrest.from_("patients").insert(patient_dict).execute()
-
-            if not result.data:
-                raise SupabaseError("Patient save returned no data")
-
-            saved = Patient.model_validate(result.data[0])
+            now = self._now()
+            row = {
+                "id": patient_id,
+                "doctor_id": doctor_id,
+                "resource": resource,
+                "identifier": resource.get("identifier"),
+                "name": resource.get("name"),
+                "updated_at": now,
+            }
+            await self._insert("patients", row, upsert=True)
             self._metrics.record_success((time.perf_counter() - start) * 1000)
-            logger.info("Patient saved", extra={"patient_id": saved.id, "doctor_id": doctor_id})
-            return saved
-
-        except Exception as e:
-            self._metrics.record_failure(str(e), is_rls="row-level security" in str(e).lower())
+            logger.info("Patient saved", extra={"patient_id": patient_id, "doctor_id": doctor_id})
+            return patient
+        except SupabaseError as e:
+            self._record_error(e)
+            raise
+        except Exception as e:  # noqa: BLE001
+            self._record_error(e)
             logger.error("Patient save failed", extra={"error": str(e), "doctor_id": doctor_id})
             raise SupabaseError(f"Failed to save patient: {e}") from e
 
@@ -241,34 +263,25 @@ class SupabaseService:
     ) -> MedicationRequest:
         """Save MedicationRequest with patient and doctor references."""
         start = time.perf_counter()
-
         try:
-            mr_dict = medication_request.to_fhir_json()
-            mr_dict["doctor_id"] = doctor_id
-            mr_dict["patient_id"] = patient_id
-            mr_dict["created_at"] = datetime.utcnow().isoformat()
-            mr_dict["updated_at"] = datetime.utcnow().isoformat()
-
-            # Ensure subject reference is set
-            if "subject" not in mr_dict:
-                mr_dict["subject"] = {"reference": f"Patient/{patient_id}"}
-
-            # Ensure requester reference
-            if "requester" not in mr_dict:
-                mr_dict["requester"] = {"reference": f"Practitioner/{doctor_id}"}
-
-            result = await self._postgrest.from_("medication_requests").insert(mr_dict).execute()
-
-            if not result.data:
-                raise SupabaseError("MedicationRequest save returned no data")
-
-            saved = MedicationRequest.model_validate(result.data[0])
+            resource = medication_request.to_fhir_json()
+            row = {
+                "id": resource.get("id"),
+                "doctor_id": doctor_id,
+                "patient_id": patient_id,
+                "resource": resource,
+                "status": resource.get("status", "active"),
+                "medication": resource.get("medicationCodeableConcept"),
+                "authored_on": resource.get("authoredOn"),
+            }
+            await self._insert("medication_requests", row)
             self._metrics.record_success((time.perf_counter() - start) * 1000)
-            logger.info("MedicationRequest saved", extra={"mr_id": saved.id, "patient_id": patient_id})
-            return saved
-
-        except Exception as e:
-            self._metrics.record_failure(str(e), is_rls="row-level security" in str(e).lower())
+            return medication_request
+        except SupabaseError as e:
+            self._record_error(e)
+            raise
+        except Exception as e:  # noqa: BLE001
+            self._record_error(e)
             logger.error("MedicationRequest save failed", extra={"error": str(e), "doctor_id": doctor_id})
             raise SupabaseError(f"Failed to save medication request: {e}") from e
 
@@ -277,40 +290,27 @@ class SupabaseService:
         bundle: Bundle,
         doctor_id: str,
     ) -> Bundle:
-        """
-        Save FHIR Bundle transactionally.
-        
-        Uses Supabase RPC for atomic transaction or falls back to sequential with rollback.
-        """
+        """Save FHIR Bundle transactionally via the optional `process_fhir_bundle` RPC."""
         start = time.perf_counter()
-
         try:
-            # Prepare bundle for storage
+            client = self._require()
             bundle_dict = bundle.to_fhir_json()
-            bundle_dict["doctor_id"] = doctor_id
-            bundle_dict["created_at"] = datetime.utcnow().isoformat()
-
-            # Use RPC for transactional bundle processing
-            result = await self._postgrest.rpc(
+            result = await client.rpc(
                 "process_fhir_bundle",
-                {
-                    "p_bundle": bundle_dict,
-                    "p_doctor_id": doctor_id,
-                }
+                {"p_bundle": bundle_dict, "p_doctor_id": doctor_id},
             ).execute()
 
             if result.data and isinstance(result.data, dict) and result.data.get("success"):
                 saved_bundle = Bundle.model_validate(result.data["bundle"])
                 self._metrics.record_success((time.perf_counter() - start) * 1000)
-                logger.info("FHIR Bundle saved transactionally", extra={"bundle_id": saved_bundle.id})
                 return saved_bundle
-            else:
-                error_msg = result.data.get("error", "Unknown bundle processing error") if result.data else "No response"
-                raise SupabaseError(f"Bundle processing failed: {error_msg}")
-
-        except Exception as e:
-            self._metrics.record_failure(str(e), is_rls="row-level security" in str(e).lower())
-            logger.error("Bundle save failed", extra={"error": str(e), "doctor_id": doctor_id})
+            error_msg = result.data.get("error", "Unknown bundle processing error") if isinstance(result.data, dict) else "No response"
+            raise SupabaseError(f"Bundle processing failed: {error_msg}")
+        except SupabaseError as e:
+            self._record_error(e)
+            raise
+        except Exception as e:  # noqa: BLE001
+            self._record_error(e)
             raise SupabaseError(f"Failed to save FHIR bundle: {e}") from e
 
     async def save_observation(
@@ -321,30 +321,25 @@ class SupabaseService:
     ) -> "Observation":
         """Save Observation (vitals, symptoms) resource."""
         start = time.perf_counter()
-
         try:
-            obs_dict = observation.to_fhir_json()
-            obs_dict["doctor_id"] = doctor_id
-            obs_dict["patient_id"] = patient_id
-            obs_dict["created_at"] = datetime.utcnow().isoformat()
-
-            if "subject" not in obs_dict:
-                obs_dict["subject"] = {"reference": f"Patient/{patient_id}"}
-            if "performer" not in obs_dict:
-                obs_dict["performer"] = [{"reference": f"Practitioner/{doctor_id}"}]
-
-            result = await self._postgrest.from_("observations").insert(obs_dict).execute()
-
-            if not result.data:
-                raise SupabaseError("Observation save returned no data")
-
-            from schemas import Observation
-            saved = Observation.model_validate(result.data[0])
+            resource = observation.to_fhir_json()
+            row = {
+                "id": resource.get("id"),
+                "doctor_id": doctor_id,
+                "patient_id": patient_id,
+                "resource": resource,
+                "code": resource.get("code"),
+                "status": resource.get("status", "final"),
+                "effective_date": resource.get("effectiveDateTime"),
+            }
+            await self._insert("observations", row)
             self._metrics.record_success((time.perf_counter() - start) * 1000)
-            return saved
-
-        except Exception as e:
-            self._metrics.record_failure(str(e), is_rls="row-level security" in str(e).lower())
+            return observation
+        except SupabaseError as e:
+            self._record_error(e)
+            raise
+        except Exception as e:  # noqa: BLE001
+            self._record_error(e)
             raise SupabaseError(f"Failed to save observation: {e}") from e
 
     # -------------------------------------------------------------------------
@@ -358,9 +353,9 @@ class SupabaseService:
     ) -> Optional[Patient]:
         """Get patient by ID with RLS filtering."""
         try:
-            result = await self._postgrest.from_("patients").select("*").eq("id", patient_id).eq("doctor_id", doctor_id).single().execute()
+            result = await self._require().from_("patients").select("resource").eq("id", patient_id).eq("doctor_id", doctor_id).limit(1).execute()
             if result.data:
-                return Patient.model_validate(result.data)
+                return Patient.model_validate(result.data[0]["resource"])
             return None
         except Exception as e:
             logger.warning("Patient fetch failed", extra={"patient_id": patient_id, "error": str(e)})
@@ -374,11 +369,11 @@ class SupabaseService:
     ) -> Optional[Patient]:
         """Find patient by identifier with RLS."""
         try:
-            result = await self._postgrest.from_("patients").select("*").eq(
+            result = await self._require().from_("patients").select("resource").eq(
                 "identifier->0->>system", system
-            ).eq("identifier->0->>value", value).eq("doctor_id", doctor_id).single().execute()
+            ).eq("identifier->0->>value", value).eq("doctor_id", doctor_id).limit(1).execute()
             if result.data:
-                return Patient.model_validate(result.data)
+                return Patient.model_validate(result.data[0]["resource"])
             return None
         except Exception as e:
             logger.warning("Patient lookup failed", extra={"system": system, "value": value, "error": str(e)})
@@ -392,11 +387,11 @@ class SupabaseService:
     ) -> list[MedicationRequest]:
         """Get active medication requests for a patient."""
         try:
-            query = self._postgrest.from_("medication_requests").select("*").eq("patient_id", patient_id).eq("doctor_id", doctor_id)
+            query = self._require().from_("medication_requests").select("resource").eq("patient_id", patient_id).eq("doctor_id", doctor_id)
             if status:
                 query = query.eq("status", status)
             result = await query.order("authored_on", desc=True).execute()
-            return [MedicationRequest.model_validate(r) for r in (result.data or [])]
+            return [MedicationRequest.model_validate(r["resource"]) for r in (result.data or [])]
         except Exception as e:
             logger.warning("Medication request fetch failed", extra={"patient_id": patient_id, "error": str(e)})
             return []
@@ -410,11 +405,11 @@ class SupabaseService:
     ) -> list[Patient]:
         """Search patients by name with RLS."""
         try:
-            query = self._postgrest.from_("patients").select("*").eq("doctor_id", doctor_id)
+            query = self._require().from_("patients").select("resource").eq("doctor_id", doctor_id)
             if name:
-                query = query.ilike("name->0->>given", f"%{name}%")
+                query = query.ilike("resource->name->0->>family", f"%{name}%")
             result = await query.limit(limit).offset(offset).execute()
-            return [Patient.model_validate(r) for r in (result.data or [])]
+            return [Patient.model_validate(r["resource"]) for r in (result.data or [])]
         except Exception as e:
             logger.warning("Patient search failed", extra={"doctor_id": doctor_id, "error": str(e)})
             return []
@@ -443,8 +438,6 @@ class SupabaseService:
             raise SupabaseError("Connection pool not initialized")
 
         async with self._pool.acquire() as conn:
-            if doctor_id:
-                await conn.execute("SET LOCAL app.current_user_id = $1", doctor_id)
             rows = await conn.fetch(query, *args)
             return [dict(r) for r in rows]
 

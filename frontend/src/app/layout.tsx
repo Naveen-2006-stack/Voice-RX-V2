@@ -1,61 +1,32 @@
 import type { Metadata, Viewport } from 'next';
-import { Inter, JetBrains_Mono } from 'next/font/google';
+import { Toaster } from 'sonner';
 import './globals.css';
-import { Providers } from '@/components/Providers';
-
-const inter = Inter({
-  subsets: ['latin'],
-  variable: '--font-inter',
-  display: 'swap',
-  weight: ['300', '400', '500', '600', '700'],
-});
-
-const jetbrainsMono = JetBrains_Mono({
-  subsets: ['latin'],
-  variable: '--font-jetbrains',
-  display: 'swap',
-  weight: ['400', '500', '600'],
-});
 
 export const metadata: Metadata = {
-  title: 'Voice RX V2 | AI-Powered Prescription Platform',
-  description: 'Real-time voice-to-prescription system with FHIR R4 compliance',
-  keywords: ['medical', 'prescription', 'AI', 'voice', 'FHIR', 'healthcare', 'clinical'],
-  authors: [{ name: 'Voice RX Team' }],
-  openGraph: {
-    title: 'Voice RX V2',
-    description: 'AI-Powered Voice-to-Prescription Platform',
-    type: 'website',
-  },
+  title: 'Voice RX — dictate prescriptions, get FHIR',
+  description: 'Voice-to-prescription workspace: dictate, review, confirm and sign. AI-generated drafts, clinician verified.',
 };
 
 export const viewport: Viewport = {
-  themeColor: [
-    { media: '(prefers-color-scheme: light)', color: '#ffffff' },
-    { media: '(prefers-color-scheme: dark)', color: '#020617' },
-  ],
   width: 'device-width',
   initialScale: 1,
-  maximumScale: 1,
+  themeColor: [
+    { media: '(prefers-color-scheme: light)', color: '#f6f7f9' },
+    { media: '(prefers-color-scheme: dark)', color: '#0e1117' },
+  ],
 };
 
-export default function RootLayout({
-  children,
-}: {
-  children: React.ReactNode;
-}) {
+const themeScript = `(function(){try{var t=localStorage.getItem('voice-rx-theme');var d=t?t==='dark':window.matchMedia('(prefers-color-scheme: dark)').matches;document.documentElement.classList.toggle('dark',d);}catch(e){}})();`;
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en" suppressHydrationWarning className={`${inter.variable} ${jetbrainsMono.variable}`}>
+    <html lang="en" suppressHydrationWarning>
       <head>
-        <link rel="preconnect" href="https://api.groq.com" />
-        <link rel="dns-prefetch" href="https://api.groq.com" />
-        <link rel="preconnect" href="https://fonts.googleapis.com" />
-        <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
+        <script dangerouslySetInnerHTML={{ __html: themeScript }} />
       </head>
-      <body className="min-h-screen bg-background font-sans antialiased">
-        <Providers>
-          {children}
-        </Providers>
+      <body>
+        {children}
+        <Toaster position="top-right" offset={96} richColors closeButton className="no-print" />
       </body>
     </html>
   );

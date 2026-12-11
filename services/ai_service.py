@@ -178,10 +178,19 @@ class AIService:
         self._client: Optional[AsyncGroq] = None
         self._metrics = AIServiceMetrics()
         self._initialized = False
+        self._json_mode_supported = True
+
+    @property
+    def is_configured(self) -> bool:
+        """True when a usable Groq API key is present."""
+        return bool(getattr(self._settings, "ai_configured", bool(self._settings.groq_api_key)))
 
     async def initialize(self) -> None:
         """Initialize the async Groq client with connection pooling."""
         if self._initialized:
+            return
+        if not self.is_configured:
+            logger.warning("GROQ_API_KEY not configured; AI service disabled")
             return
 
         self._client = AsyncGroq(
@@ -244,6 +253,8 @@ class AIService:
 
         if not self._initialized:
             await self.initialize()
+        if self._client is None:
+            raise AIServiceError("AI service not configured: set GROQ_API_KEY")
 
         use_self_correction = (
             enable_self_correction 
@@ -266,17 +277,7 @@ class AIService:
 
             try:
                 # Call Groq with structured JSON output
-                response = await self._client.chat.completions.create(
-                    model=self._settings.groq_llm_model,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    temperature=self._settings.groq_temperature,
-                    max_tokens=self._settings.groq_max_tokens,
-                    top_p=self._settings.groq_top_p,
-                    response_format={"type": "json_object"},
-                )
+                response = await self._chat_completion(system_prompt, user_prompt)
 
                 llm_latency = (time.perf_counter() - llm_start) * 1000
                 raw_content = response.choices[0].message.content
@@ -319,7 +320,11 @@ class AIService:
                 if attempts < max_attempts and use_self_correction:
                     # Self-correction attempt
                     self._metrics.record_self_correction()
-                    system_prompt = self._build_self_correction_prompt(ve, last_invalid_json)
+                    system_prompt = (
+                        self._build_system_prompt(patient_context)
+                        + "\n\n"
+                        + self._build_self_correction_prompt(ve, last_invalid_json)
+                    )
                     continue
                 
                 break
@@ -343,6 +348,35 @@ class AIService:
         # Return fallback draft extraction
         return self._create_fallback_extraction(transcript, str(last_error))
 
+    async def _chat_completion(self, system_prompt: str, user_prompt: str) -> Any:
+        """Call Groq chat completions in JSON mode; fall back to plain text if rejected."""
+        kwargs: dict[str, Any] = dict(
+            model=self._settings.groq_llm_model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=self._settings.groq_temperature,
+            max_tokens=self._settings.groq_max_tokens,
+            top_p=self._settings.groq_top_p,
+        )
+        if self._json_mode_supported:
+            try:
+                return await self._client.chat.completions.create(
+                    response_format={"type": "json_object"}, **kwargs
+                )
+            except Exception as e:  # noqa: BLE001
+                msg = str(e).lower()
+                status = getattr(e, "status_code", None)
+                if status == 400 or "response_format" in msg or "json" in msg:
+                    logger.warning(
+                        "Model rejected json_object response_format; falling back to plain text: %s", e
+                    )
+                    self._json_mode_supported = False
+                else:
+                    raise
+        return await self._client.chat.completions.create(**kwargs)
+
     async def transcribe_audio(
         self,
         audio_bytes: bytes,
@@ -365,6 +399,8 @@ class AIService:
         """
         if not self._initialized:
             await self.initialize()
+        if self._client is None:
+            raise AIServiceError("AI service not configured: set GROQ_API_KEY")
 
         start_time = time.perf_counter()
         
@@ -383,10 +419,11 @@ class AIService:
                 temperature=0.0,
             )
 
+            text = response if isinstance(response, str) else getattr(response, "text", str(response))
             latency = (time.perf_counter() - start_time) * 1000
-            logger.info("Audio transcription completed", extra={"latency_ms": latency, "chars": len(response)})
-            
-            return response
+            logger.info("Audio transcription completed", extra={"latency_ms": latency, "chars": len(text)})
+
+            return text.strip()
 
         except Exception as e:
             latency = (time.perf_counter() - start_time) * 1000
@@ -433,7 +470,13 @@ class AIService:
             cleaned = cleaned[:-3]
         cleaned = cleaned.strip()
 
-        data = json.loads(cleaned)
+        try:
+            data = json.loads(cleaned)
+        except json.JSONDecodeError:
+            start, end = cleaned.find("{"), cleaned.rfind("}")
+            if start == -1 or end <= start:
+                raise
+            data = json.loads(cleaned[start : end + 1])
         return ClinicalExtraction.model_validate(data)
 
     def _calculate_confidence(self, extraction: ClinicalExtraction, transcript: str) -> float:
@@ -517,6 +560,10 @@ class AIService:
             "flac": "audio/flac",
             "ogg": "audio/ogg",
             "webm": "audio/webm",
+            "mp4": "audio/mp4",
+            "mpeg": "audio/mpeg",
+            "mpga": "audio/mpeg",
+            "oga": "audio/ogg",
         }
         return mime_map.get(ext, "audio/wav")
 
@@ -540,8 +587,8 @@ class ExtractionError(AIServiceError):
     pass
 
 
-class ValidationError(AIServiceError):
-    """Schema validation error with details."""
+class ExtractionValidationError(AIServiceError):
+    """Schema validation error with details (distinct from pydantic.ValidationError)."""
     def __init__(self, message: str, errors: list[dict]) -> None:
         super().__init__(message)
         self.errors = errors

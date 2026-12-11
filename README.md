@@ -1,4 +1,36 @@
-# Voice RX V2 - Voice-to-Prescription AI Backend
+# Voice RX V2 – Voice-to-Prescription
+
+Dictate a prescription by voice (or type it). Voice RX transcribes it with Groq Whisper, extracts medications, vitals, symptoms and allergies with an LLM, and turns them into an editable prescription draft plus an HL7 FHIR R4 bundle. A clinician reviews, confirms each medication, clears safety alerts and signs.
+
+![Workspace](docs/screenshots/workspace-light.png)
+
+| Dark | Mobile |
+|---|---|
+| ![Dark](docs/screenshots/desktop-dark.png) | ![Mobile](docs/screenshots/mobile.png) |
+
+**Highlights:** real microphone recording with live waveform, pause/resume and playback before sending · "Type instead" text dictation · editable medication cards with confirm/remove/add · vitals with normal-range flags · allergy-class and duplicate-drug safety checks that block signing · searchable signed-prescription history · print-ready Rx, FHIR JSON download, copy transcript/summary · keyboard shortcuts (`R` record, `Ctrl/⌘+Enter` sign, `Ctrl/⌘+K` search, `?` help) · light/dark themes · Demo mode that works with no API keys.
+
+> AI output is a draft. A clinician must verify every field before use.
+
+## Run it in two terminals
+
+```bash
+# 1) Backend (Python 3.11+; works on 3.13)
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env      # add GROQ_API_KEY; Supabase is optional
+uvicorn main:app --reload --port 8000
+
+# 2) Frontend (Node 20+)
+cd frontend && npm install && cp .env.example .env.local && npm run dev
+# open http://localhost:3000
+```
+
+Without a Groq key the app still runs: turn on **Demo mode** in the header to use a local rule-based parser. Drafts, patients and history are stored in your browser; Supabase persistence only runs when Supabase is configured and a real (UUID) doctor id is sent. See [frontend/README.md](frontend/README.md) for UI details.
+
+---
+
+# Backend reference
 
 Production-ready, fully asynchronous FastAPI backend for real-time physician dictation processing with HL7 FHIR R4 compliance.
 
@@ -6,7 +38,7 @@ Production-ready, fully asynchronous FastAPI backend for real-time physician dic
 
 ```
 ┌─────────────────┐     ┌──────────────────┐     ┌──────────────────┐
-│  Audio / Text   │────▶│  Groq Whisper    │────▶│  Groq Llama 3.1  │
+│  Audio / Text   │────▶│  Groq Whisper    │────▶│  Groq LLM        │
 │  Ingestion      │     │  Transcription   │     │  Clinical NER    │
 └─────────────────┘     └──────────────────┘     └────────┬─────────┘
                                                           │
@@ -20,7 +52,7 @@ Production-ready, fully asynchronous FastAPI backend for real-time physician dic
 
 ## Features
 
-- **Ultra-low latency AI inference** via Groq (Llama 3.1 70B + Whisper Large v3)
+- **Ultra-low latency AI inference** via Groq (`openai/gpt-oss-120b` + Whisper Large v3 Turbo)
 - **Strict FHIR R4 compliance** with Pydantic v2 validation
 - **Self-correcting LLM extraction** - auto-retry on validation failures
 - **Row Level Security** - multi-tenant data isolation via Supabase RLS
@@ -34,7 +66,7 @@ Production-ready, fully asynchronous FastAPI backend for real-time physician dic
 
 - Python 3.11+
 - Groq API key ([console.groq.com](https://console.groq.com))
-- Supabase project ([supabase.com](https://supabase.com))
+- (Optional) Supabase project ([supabase.com](https://supabase.com))
 
 ### Installation
 
@@ -48,75 +80,29 @@ python -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\activate
 
 # Install dependencies
-pip install -r requirements.txt
+pip install -r requirements.txt   # tests/lint: pip install -r requirements-dev.txt
 
 # Configure environment
 cp .env.example .env
 # Edit .env with your API keys
 ```
 
-### Database Setup (Supabase)
+### Database Setup (Supabase, optional)
 
-Run the following SQL in Supabase SQL Editor:
+Supabase is optional. Without it the API still works and returns the FHIR resources, with a
+"Persistence skipped" warning in the response. To enable persistence, run
+[`supabase/migrations/001_init.sql`](supabase/migrations/001_init.sql) (SQL editor, `supabase db push`
+or `psql -f`). It creates `patients`, `medication_requests` and `observations` (full FHIR resource in a
+`resource` JSONB column plus indexed columns) and RLS policies based on `auth.uid()`.
 
-```sql
--- Enable UUID extension
-CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+Then set `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`. Persistence only happens when the doctor id
+(`X-Doctor-ID` header, or the authenticated user) is a UUID of an existing `auth.users` row and the patient
+id is a UUID; otherwise persistence is skipped with a warning (the dev default `doctor-dev-001` is not a UUID).
 
--- Patients table
-CREATE TABLE patients (
-    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    doctor_id UUID NOT NULL REFERENCES auth.users(id),
-    resource JSONB NOT NULL,
-    identifier JSONB,
-    name JSONB,
-    created_at TIMESTAMPTZ DEFAULT NOW(),
-    updated_at TIMESTAMPTZ DEFAULT NOW()
-);
+### Run Tests
 
--- Medication Requests table
-CREATE TABLE medication_requests (
-    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    doctor_id UUID NOT NULL REFERENCES auth.users(id),
-    patient_id UUID NOT NULL REFERENCES patients(id),
-    resource JSONB NOT NULL,
-    status TEXT NOT NULL,
-    medication JSONB,
-    authored_on TIMESTAMPTZ,
-    created_at TIMESTAMPTZ DEFAULT NOW()
-);
-
--- Observations table (vitals, symptoms)
-CREATE TABLE observations (
-    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    doctor_id UUID NOT NULL REFERENCES auth.users(id),
-    patient_id UUID NOT NULL REFERENCES patients(id),
-    resource JSONB NOT NULL,
-    code JSONB NOT NULL,
-    status TEXT NOT NULL,
-    effective_date TIMESTAMPTZ,
-    created_at TIMESTAMPTZ DEFAULT NOW()
-);
-
--- RLS Policies
-ALTER TABLE patients ENABLE ROW LEVEL SECURITY;
-ALTER TABLE medication_requests ENABLE ROW LEVEL SECURITY;
-ALTER TABLE observations ENABLE ROW LEVEL SECURITY;
-
--- Patients can only see their own
-CREATE POLICY "doctor_isolation_patients" ON patients
-    USING (doctor_id = (current_setting('request.jwt.claims', true))::jsonb->>'sub');
-
-CREATE POLICY "doctor_isolation_meds" ON medication_requests
-    USING (doctor_id = (current_setting('request.jwt.claims', true))::jsonb->>'sub');
-
-CREATE POLICY "doctor_isolation_obs" ON observations
-    USING (doctor_id = (current_setting('request.jwt.claims', true))::jsonb->>'sub');
-
--- Indexes for performance
-CREATE INDEX idx_patients_doctor ON patients(doctor_id);
-CREATE INDEX idx_meds_patient ON medication_requests(patient_id);
-CREATE INDEX idx_obs_patient ON observations(patient_id);
+```bash
+pip install -r requirements-dev.txt && python -m pytest
 ```
 
 ### Run Development Server
@@ -220,11 +206,12 @@ Key settings in `.env`:
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `GROQ_API_KEY` | Groq API key | Required |
-| `SUPABASE_URL` | Supabase project URL | Required |
-| `SUPABASE_SERVICE_ROLE_KEY` | Service role key for RLS bypass | Required |
-| `GROQ_LLM_MODEL` | LLM model | `llama-3.1-70b-versatile` |
-| `GROQ_WHISPER_MODEL` | Whisper model | `whisper-large-v3` |
+| `GROQ_API_KEY` | Groq API key (without it `/health` works but dictation returns 503) | optional at startup |
+| `SUPABASE_URL` | Supabase project URL | optional |
+| `SUPABASE_SERVICE_ROLE_KEY` | Service role key (backend only) | optional |
+| `GROQ_LLM_MODEL` | LLM model (JSON mode is used when supported, otherwise JSON is parsed from text) | `openai/gpt-oss-120b` |
+| `GROQ_WHISPER_MODEL` | Whisper model | `whisper-large-v3-turbo` |
+| `CORS_ORIGINS` | Allowed origins | `http://localhost:3000`, `http://127.0.0.1:3000`, `http://localhost:5173` |
 | `FHIR_SELF_CORRECTION_ENABLED` | Enable auto-retry | `true` |
 | `LOG_LEVEL` | Log level | `INFO` |
 
@@ -280,7 +267,10 @@ voice-rx-v2/
 ├── main.py                 # FastAPI app, routes, middleware
 ├── config.py               # Pydantic Settings configuration
 ├── schemas.py              # FHIR R4 Pydantic v2 models
-├── requirements.txt        # Dependencies
+├── requirements.txt        # Runtime dependencies
+├── requirements-dev.txt    # Test/lint dependencies
+├── supabase/migrations/    # SQL schema + RLS (001_init.sql)
+├── tests/                  # pytest suite (no network / .env needed)
 ├── .env.example           # Environment template
 ├── services/
 │   ├── __init__.py
