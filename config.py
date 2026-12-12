@@ -32,7 +32,7 @@ class Settings(BaseSettings):
 
     # Groq API (LLM + Whisper). Optional at startup; dictation returns 503 without a key.
     groq_api_key: str = ""
-    groq_api_base: str = "https://api.groq.com/openai/v1"
+    groq_api_base: str = "https://api.groq.com"
     groq_llm_model: str = Field(default="openai/gpt-oss-120b")
     groq_whisper_model: str = Field(default="whisper-large-v3-turbo")
     groq_timeout_seconds: float = Field(default=30.0, ge=1.0, le=120.0)

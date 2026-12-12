@@ -193,9 +193,14 @@ class AIService:
             logger.warning("GROQ_API_KEY not configured; AI service disabled")
             return
 
+        # AsyncGroq appends /openai/v1/* to base_url; strip it if configured in OpenAI-compat form.
+        base_url = (self._settings.groq_api_base or "https://api.groq.com").rstrip("/")
+        if base_url.endswith("/openai/v1"):
+            base_url = base_url[: -len("/openai/v1")]
+
         self._client = AsyncGroq(
             api_key=self._settings.groq_api_key,
-            base_url=self._settings.groq_api_base,
+            base_url=base_url,
             timeout=self._settings.groq_llm_timeout,
             max_retries=self._settings.groq_max_retries,
         )
